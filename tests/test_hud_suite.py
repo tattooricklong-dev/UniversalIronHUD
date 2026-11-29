@@ -728,7 +728,16 @@ class TestPotentiometerAndPresets(unittest.TestCase):
         self.assertTrue(verify_frame_crc(bytearray(frame)))
         self.assertTrue(verify_frame_crc(memoryview(frame)))
 
-        # Reject short, oversize, tampered header, tampered CRC, multi-byte itemsize spoof, and non-bytes
+        u32_valid = array.array("I")
+        u32_valid.frombytes(frame)
+        self.assertTrue(verify_frame_crc(memoryview(u32_valid)))
+        u32_bad = array.array("I", u32_valid)
+        u32_bad[-1] ^= 0x01
+        self.assertFalse(verify_frame_crc(memoryview(u32_bad)))
+
+        # Reject 2D, strided, short, oversize, tampered, multi-byte itemsize spoof, and non-bytes
+        self.assertFalse(verify_frame_crc(memoryview(frame).cast("B", shape=[4, 8])))
+        self.assertFalse(verify_frame_crc(memoryview(bytearray(64))[::2]))
         self.assertFalse(verify_frame_crc(frame[:31]))
         self.assertFalse(verify_frame_crc(frame + b"\x00"))
         for offset in (0, 5, 16, 27, 28, 31):

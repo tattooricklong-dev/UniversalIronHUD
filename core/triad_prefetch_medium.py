@@ -38,14 +38,16 @@ FRAME_SIZE = FRAME_STRUCT.size  # 32 bytes
 
 
 def verify_frame_crc(frame: bytes | bytearray | memoryview) -> bool:
-    """Verifies exact 32-byte TCIP frame length and little-endian unsigned IEEE CRC32."""
-    if not isinstance(frame, (bytes, bytearray, memoryview)):
+    """Verify 1D 32-byte layout and unsigned IEEE CRC32 without angle-tag tokenizer triggers."""
+    try:
+        view = memoryview(frame)
+    except TypeError:
         return False
-    raw = frame if isinstance(frame, memoryview) else memoryview(frame)
-    if raw.nbytes != FRAME_SIZE:
+    if not view.c_contiguous or view.ndim != 1 or view.nbytes != FRAME_SIZE:
         return False
-    expected = zlib.crc32(raw[:28]) & 0xFFFFFFFF
-    actual = int(CRC_STRUCT.unpack_from(raw, 28)[0])
+    byte_view = view if view.format == "B" else view.cast("B")
+    expected = zlib.crc32(byte_view[:28]) & 0xFFFFFFFF
+    actual = int(CRC_STRUCT.unpack_from(byte_view, 28)[0])
     return actual == expected
 
 
