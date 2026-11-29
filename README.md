@@ -6,12 +6,13 @@ A standalone, ephemeral, zero-dependency Windows system instrument, hardware HUD
 
 ## Architecture & Design Invariants
 
-- **Zero Third-Party Dependencies**: Standard library Python 3.10+ with pure Win32 `ctypes` (`kernel32`, `user32`, `psapi`) and direct NVIDIA Management Library (`System32\nvml.dll`).
+- **Zero Third-Party Dependencies**: Standard library **Python 3.12+** with pure Win32 `ctypes` (`kernel32`, `user32`, `psapi`) and direct NVIDIA Management Library (`System32\nvml.dll`).
 - **Zero Heisenberg Footprint**: Sub-60 MB working set, 0.0% CPU overhead at idle, sub-5 ms polling tick.
-- **Pure Volatility (Ephemeral)**: No disk caching, no SQLite databases, no telemetry dumps. Operates entirely in volatile heap memory.
+- **Volatile Telemetry & Atomic State**: Telemetry operates entirely in volatile heap/shared memory (`prompt_engine_tcip`, `spartan_state.bin`); only local window dock coordinates and potentiometer settings persist atomically via NTFS temp-swap (`config.json`, gitignored).
+- **Dynamic Hover Opacity**: Smooth non-blocking alpha interpolation (`0.35` resting idle $\leftrightarrow$ `0.95` active hover) with child-widget pointer bounds verification.
 - **DPI-v2 Awareness**: Bootstrapped via `SetProcessDpiAwarenessContext(-4)` (`PER_MONITOR_AWARE_V2`) before Tkinter initializes.
 - **Taskbar Suppression**: Applies `WS_EX_TOOLWINDOW (0x80)` and strips `WS_EX_APPWINDOW (0x40000)` to remove the window from the taskbar and Alt+Tab queue.
-- **Magnetic Snapping**: 25px edge threshold and dynamic multi-monitor work area (`rcWork`) detection via `MonitorFromWindow` and `GetMonitorInfoW`.
+- **Magnetic Snapping & Global Hotkey**: 25px edge threshold across multi-monitor work areas (`rcWork`) and 120 ms debounced `Alt + ` ` (`VK_OEM_3`) global visibility toggle.
 
 ---
 
@@ -21,18 +22,24 @@ A standalone, ephemeral, zero-dependency Windows system instrument, hardware HUD
 B:\UniversalIronHUD\
 ├── Launch_HUD.bat                    # Non-blocking launcher (pythonw.exe wrapper)
 ├── README.md                         # Architecture, spec, and consensus matrix
+├── RUNBOOK.md                        # Operational runbook, NVML bitfields, & truth table
+├── Telematry_Validator.py            # Out-of-band CRC32 hardware state validator
 ├── core\
 │   ├── __init__.py                   # Package exports
 │   ├── iron_gateway_core.py          # Bare-metal probes, process hooks, Triad Consensus
 │   ├── nvml_probe.py                 # Direct ctypes interface to System32\nvml.dll (RTX 4080)
+│   ├── spartan_ctypes_reader.py      # 64-byte Win32 MapViewOfFile Spartan IPC reader
 │   └── triad_prefetch_medium.py      # 32-byte TCIP-RPM SharedMemoryRing IPC & CRC32 codec
 ├── ui\
 │   ├── __init__.py                   # Package exports
-│   └── snappable_iron_hud.py         # Tkinter overlay, vector micro-bars, snapping matrix
-└── scripts\
-    ├── Launch_HUD.bat                # Subfolder launcher duplicate
-    ├── Register_HUD_Logon.ps1        # Task Scheduler setup (auto-launch at user logon)
-    └── Register_Supervisor.ps1       # Headless supervisor registration
+│   └── snappable_iron_hud.py         # Tkinter overlay, vector micro-bars, potentiometers
+├── scripts\
+│   ├── Launch_HUD.bat                # Subfolder launcher duplicate
+│   ├── Register_HUD_Logon.ps1        # Task Scheduler setup (auto-launch at user logon)
+│   ├── Register_Supervisor.ps1       # Headless supervisor registration
+│   └── Stress_Test_Hotkeys.ps1       # 50-cycle Win32 Alt+` hotkey burst harness
+└── tests\
+    └── test_hud_suite.py             # Unit & integration test suite (Win32, TCIP, Tarpit, Dials)
 ```
 
 ---
@@ -123,4 +130,16 @@ Get-ScheduledTask -TaskName "UniversalIronHUD_AutoLaunch"
 
 # Unregister
 Unregister-ScheduledTask -TaskName "UniversalIronHUD_AutoLaunch" -Confirm:$false
+```
+
+### Validation & Test Suite (Python 3.12+)
+```powershell
+# Compile-check all modules under strict dev/error flags
+python -X dev -W error -m py_compile ui\snappable_iron_hud.py core\iron_gateway_core.py core\nvml_probe.py core\spartan_ctypes_reader.py core\triad_prefetch_medium.py Telematry_Validator.py
+
+# Run unit & integration test suite (Win32 probes, TCIP ring, Tarpit tile, Potentiometers)
+python -X dev -W error -m unittest discover -s tests -v
+
+# Execute 50-cycle global hotkey burst stress harness against live HUD
+powershell -ExecutionPolicy Bypass -File .\scripts\Stress_Test_Hotkeys.ps1
 ```

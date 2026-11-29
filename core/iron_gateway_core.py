@@ -257,6 +257,19 @@ class TriadSupervisor:
             self._cpu_cache = max(0.0, min(100.0, round(utilization, 1)))
         return self._cpu_cache
 
+    def get_effective_ceilings(self) -> Dict[str, float]:
+        """Computes active Triad consensus trip ceilings from current potentiometer dials."""
+        arch = max(0.2, min(2.0, float(self.architect_dial)))
+        shad = max(0.2, min(2.0, float(self.shadowsmith_dial)))
+        return {
+            "ram_pct": round(min(100.0, 85.0 / arch), 1),
+            "arbiter_ram_pct": round(min(100.0, 75.0 / arch), 1),
+            "cpu_pct": round(min(100.0, 80.0 / shad), 1),
+            "arbiter_cpu_pct": round(min(100.0, 65.0 / shad), 1),
+            "gpu_temp_c": round(82.0 / shad, 1),
+            "vram_pct": round(min(100.0, 90.0 / shad), 1),
+        }
+
     def evaluate_consensus(self, vitals: Dict[str, Any]) -> Tuple[str, Dict[str, bool]]:
         ram_ceiling = 85.0 / self.architect_dial
         cpu_ceiling = 80.0 / self.shadowsmith_dial

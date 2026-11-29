@@ -42,11 +42,13 @@ from core.triad_prefetch_medium import (
     TCIP_RING_NAME,
 )
 from ui.snappable_iron_hud import (
+    PRESET_PROFILES,
     SnappableIronHUD,
     TARPIT_STANDBY_FG,
     TARPIT_STANDBY_TEXT,
     TRIAD_STANDBY_FG,
     TRIAD_STANDBY_TEXT,
+    format_ceiling_readout,
     format_tarpit_transmuter_readout,
     format_tcip_triad_readout,
     get_all_monitors_workareas,
@@ -467,6 +469,97 @@ class TestTcipHudRingSubscriber(unittest.TestCase):
             )
             self.assertIn("TARPIT: STALE", stale_txt)
             self.assertEqual(stale_fg, "#F59E0B")
+
+
+class TestPotentiometerAndPresets(unittest.TestCase):
+    def test_supervisor_effective_ceilings_and_readout(self) -> None:
+        sup = TriadSupervisor()
+        base = sup.get_effective_ceilings()
+        self.assertEqual(base["ram_pct"], 85.0)
+        self.assertEqual(base["cpu_pct"], 80.0)
+        self.assertEqual(base["gpu_temp_c"], 82.0)
+        self.assertEqual(base["vram_pct"], 90.0)
+
+        sup.architect_dial = 1.25
+        sup.shadowsmith_dial = 1.6
+        tight = sup.get_effective_ceilings()
+        self.assertEqual(tight["ram_pct"], 68.0)
+        self.assertEqual(tight["cpu_pct"], 50.0)
+        self.assertEqual(tight["gpu_temp_c"], 51.2)
+        self.assertEqual(tight["vram_pct"], 56.2)
+
+        banner = format_ceiling_readout(1.0, 1.0)
+        self.assertIn("CEIL: RAM 85% | CPU 80% | GPU 82°C | VRAM 90%", banner)
+
+    def test_preset_profiles_potentiometer_reset_and_atomic_persistence(self) -> None:
+        self.assertIn("GAME", PRESET_PROFILES)
+        self.assertEqual(PRESET_PROFILES["GAME"]["target"], "Stalker2-Win64-Shipping.exe")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_file = Path(tmp_dir) / "config.json"
+            hud = object.__new__(SnappableIronHUD)
+            hud.core = TriadSupervisor()
+            hud._alpha_idle = 0.35
+            hud._alpha_current = 0.35
+            hud.lbl_ceilings = _LabelStub()  # type: ignore[assignment]
+            hud.scale_arch = MagicMock()
+            hud.scale_shad = MagicMock()
+            hud.scale_cad = MagicMock()
+            hud.scale_alpha = MagicMock()
+            hud.target_input = MagicMock()
+            hud.update_idletasks = MagicMock()  # type: ignore[method-assign]
+            hud.winfo_x = MagicMock(return_value=120)  # type: ignore[method-assign]
+            hud.winfo_y = MagicMock(return_value=80)  # type: ignore[method-assign]
+
+            with patch("ui.snappable_iron_hud.CONFIG_PATH", cfg_file):
+                getattr(hud, "_apply_preset")("GAME")
+                self.assertEqual(hud.core.target_name, "Stalker2-Win64-Shipping.exe")
+                self.assertEqual(hud.core.architect_dial, 1.2)
+                self.assertEqual(hud.core.shadowsmith_dial, 1.3)
+                self.assertEqual(hud.core.cadence_ms, 250)
+                self.assertIn("RAM 71%", str(hud.lbl_ceilings.cget("text")))
+
+                getattr(hud, "_on_idle_alpha_dial")(0.55)
+                self.assertEqual(hud._alpha_idle, 0.55)
+                getattr(hud, "_save_dock_position")()
+
+                saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["x"], 120)
+                self.assertEqual(saved["y"], 80)
+                self.assertEqual(saved["architect_dial"], 1.2)
+                self.assertEqual(saved["shadowsmith_dial"], 1.3)
+                self.assertEqual(saved["cadence_ms"], 250)
+                self.assertEqual(saved["idle_alpha"], 0.55)
+                self.assertEqual(saved["target_name"], "Stalker2-Win64-Shipping.exe")
+
+                # Reset restores baseline multipliers, cadence, and idle alpha
+                hud.reset_potentiometers()
+                self.assertEqual(hud.core.architect_dial, 1.0)
+                self.assertEqual(hud.core.shadowsmith_dial, 1.0)
+                self.assertEqual(hud.core.cadence_ms, 500)
+                self.assertEqual(hud._alpha_idle, 0.35)
+
+                # Reload from custom config restores clamped values
+                cfg_file.write_text(
+                    json.dumps(
+                        {
+                            "x": 40,
+                            "y": 50,
+                            "architect_dial": 1.4,
+                            "shadowsmith_dial": 1.5,
+                            "cadence_ms": 300,
+                            "idle_alpha": 0.45,
+                            "target_name": "python.exe",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                getattr(hud, "_load_tuning_state")()
+                self.assertEqual(hud.core.architect_dial, 1.4)
+                self.assertEqual(hud.core.shadowsmith_dial, 1.5)
+                self.assertEqual(hud.core.cadence_ms, 300)
+                self.assertEqual(hud._alpha_idle, 0.45)
+                self.assertEqual(hud.core.target_name, "python.exe")
 
 
 if __name__ == "__main__":

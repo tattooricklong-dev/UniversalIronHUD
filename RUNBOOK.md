@@ -9,14 +9,20 @@ Base Root: `B:\UniversalIronHUD`
 ```
 B:\UniversalIronHUD\
 ├── Launch_HUD.bat                    # Non-blocking launcher (pythonw.exe wrapper)
+├── Telematry_Validator.py            # Out-of-band CRC32 hardware state validator
 ├── core\
 │   ├── iron_gateway_core.py          # Win32 probes, Triad consensus, process inspection/kill
 │   ├── nvml_probe.py                 # Direct ctypes interface to System32\nvml.dll (RTX 4080)
+│   ├── spartan_ctypes_reader.py      # 64-byte Win32 MapViewOfFile Spartan IPC reader
 │   └── triad_prefetch_medium.py      # 32-byte TCIP SharedMemoryRing IPC & CRC32 verifier
 ├── ui\
-│   └── snappable_iron_hud.py         # Tkinter overlay, DPI-v2 context, magnetic snapping, vector bars
-└── scripts\
-    └── Register_HUD_Logon.ps1        # Task Scheduler setup (silent execution at logon)
+│   └── snappable_iron_hud.py         # Tkinter overlay, DPI-v2, snapping, hover alpha, potentiometers
+├── scripts\
+│   ├── Register_HUD_Logon.ps1        # Task Scheduler setup (silent execution at logon)
+│   ├── Register_Supervisor.ps1       # Headless supervisor registration
+│   └── Stress_Test_Hotkeys.ps1       # 50-cycle Win32 Alt+` hotkey burst harness
+└── tests\
+    └── test_hud_suite.py             # Unit & integration test suite
 ```
 
 ---

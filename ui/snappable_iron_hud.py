@@ -32,6 +32,14 @@ TRANSMUTER_PULSE_FILE = TARPIT_TELEMETRY_DIR / "transmuter_pulse.json"
 TARPIT_STANDBY_TEXT = "TARPIT: STANDBY [LURE OFFLINE]"
 TARPIT_STANDBY_FG = "#64748B"
 
+PRESET_PROFILES: Dict[str, Dict[str, Any]] = {
+    "SYS": {"target": "ALL_SYSTEM", "architect": 1.0, "shadowsmith": 1.0, "cadence_ms": 500},
+    "DEV": {"target": "python.exe", "architect": 1.1, "shadowsmith": 1.1, "cadence_ms": 400},
+    "GAME": {"target": "Stalker2-Win64-Shipping.exe", "architect": 1.2, "shadowsmith": 1.3, "cadence_ms": 250},
+    "3D": {"target": "blender.exe", "architect": 1.2, "shadowsmith": 1.2, "cadence_ms": 300},
+    "MEDIA": {"target": "resolve.exe", "architect": 1.1, "shadowsmith": 1.2, "cadence_ms": 400},
+}
+
 _K32_SHARED_IO: Any = None
 _INVALID_HANDLE_VALUE: int = -1
 if sys.platform == "win32":
@@ -250,6 +258,20 @@ def format_tarpit_transmuter_readout(
 
     return f"{line_tarpit}\n{line_xmuter}", fg
 
+
+def format_ceiling_readout(architect_dial: float, shadowsmith_dial: float) -> str:
+    """Formats live Triad trip ceilings from Architect & Shadowsmith potentiometer dials."""
+    arch = max(0.2, min(2.0, float(architect_dial)))
+    shad = max(0.2, min(2.0, float(shadowsmith_dial)))
+    ram_ceil = min(100.0, 85.0 / arch)
+    cpu_ceil = min(100.0, 80.0 / shad)
+    temp_ceil = 82.0 / shad
+    vram_ceil = min(100.0, 90.0 / shad)
+    return (
+        f"CEIL: RAM {ram_ceil:.0f}% | CPU {cpu_ceil:.0f}% | "
+        f"GPU {temp_ceil:.0f}°C | VRAM {vram_ceil:.0f}%"
+    )
+
 # --- 2. Multi-Monitor Work Area Resolution ---
 
 class RECT(ctypes.Structure):
@@ -388,6 +410,7 @@ class SnappableIronHUD(tk.Tk):
         self._build_header_surface()
         self._build_telemetry_surface()
         self._build_potentiometer_surface()
+        self._load_tuning_state()
 
         # Window protocols
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -472,15 +495,72 @@ class SnappableIronHUD(tk.Tk):
         except Exception:
             return default_x, default_y
 
+    def _load_tuning_state(self) -> None:
+        """Restores optional potentiometer dials, idle alpha, and target hook from config.json."""
+        if not CONFIG_PATH.exists():
+            return
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+
+            if "architect_dial" in data:
+                arch = max(0.2, min(2.0, round(float(data["architect_dial"]), 2)))
+                self.core.architect_dial = arch
+                if "scale_arch" in self.__dict__:
+                    self.scale_arch.set(arch)
+
+            if "shadowsmith_dial" in data:
+                shad = max(0.2, min(2.0, round(float(data["shadowsmith_dial"]), 2)))
+                self.core.shadowsmith_dial = shad
+                if "scale_shad" in self.__dict__:
+                    self.scale_shad.set(shad)
+
+            if "cadence_ms" in data:
+                cad = max(100, min(2000, int(float(data["cadence_ms"]))))
+                self.core.cadence_ms = cad
+                if "scale_cad" in self.__dict__:
+                    self.scale_cad.set(cad)
+
+            if "idle_alpha" in data:
+                alpha = max(0.15, min(0.95, round(float(data["idle_alpha"]), 2)))
+                self._alpha_idle = alpha
+                self._alpha_current = alpha
+                try:
+                    self.attributes("-alpha", alpha)
+                except Exception:
+                    pass
+                if "scale_alpha" in self.__dict__:
+                    self.scale_alpha.set(alpha)
+
+            if "target_name" in data and isinstance(data["target_name"], str):
+                tgt = data["target_name"].strip() or "ALL_SYSTEM"
+                self.core.target_name = tgt
+                if "target_input" in self.__dict__:
+                    self.target_input.set(tgt)
+
+            self._refresh_ceiling_readout()
+        except Exception:
+            pass
+
     def _save_dock_position(self) -> None:
-        """Atomically persists window geometry to config.json using an NTFS temp file swap."""
+        """Atomically persists window geometry and potentiometer state to config.json via NTFS swap."""
         temp_config_path = CONFIG_PATH.with_suffix(".tmp")
         try:
             self.update_idletasks()
-            payload = {
+            payload: Dict[str, Any] = {
                 "x": int(self.winfo_x()),
-                "y": int(self.winfo_y())
+                "y": int(self.winfo_y()),
             }
+            core = self.__dict__.get("core")
+            if core is not None:
+                payload["architect_dial"] = round(float(getattr(core, "architect_dial", 1.0)), 2)
+                payload["shadowsmith_dial"] = round(float(getattr(core, "shadowsmith_dial", 1.0)), 2)
+                payload["cadence_ms"] = int(getattr(core, "cadence_ms", 500))
+                payload["target_name"] = str(getattr(core, "target_name", "ALL_SYSTEM"))
+            if "_alpha_idle" in self.__dict__:
+                payload["idle_alpha"] = round(float(self._alpha_idle), 2)
 
             # 1. Write payload to temporary staging file
             with open(temp_config_path, "w", encoding="utf-8") as f:
@@ -591,10 +671,10 @@ class SnappableIronHUD(tk.Tk):
         entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         entry.bind("<Return>", lambda e: self._commit_target())
 
-        for preset in ["SYS", "DEV", "3D", "MEDIA"]:
+        for preset in PRESET_PROFILES:
             btn = tk.Button(
                 target_row, text=preset, command=lambda p=preset: self._apply_preset(p),
-                **self._btn_palette(bg="#1E293B")
+                **{**self._btn_palette(bg="#1E293B"), "padx": 3, "font": ("Consolas", 7, "bold")}
             )
             btn.pack(side=tk.LEFT, padx=1)
 
@@ -683,17 +763,42 @@ class SnappableIronHUD(tk.Tk):
         self.dials = tk.Frame(self.body, bg="#0F172A", padx=4, pady=4)
         self.dials.pack(fill=tk.X, pady=(6, 0))
 
+        dial_hdr = tk.Frame(self.dials, bg="#0F172A")
+        dial_hdr.pack(fill=tk.X, pady=(0, 2))
+
+        tk.Label(
+            dial_hdr, text="TUNING // POTENTIOMETERS", fg="#94A3B8", bg="#0F172A",
+            font=("Consolas", 7, "bold"), anchor="w"
+        ).pack(side=tk.LEFT)
+
+        self.btn_reset_dials = tk.Button(
+            dial_hdr, text="[RESET]", command=self.reset_potentiometers,
+            **{**self._btn_palette(fg="#38BDF8", bg="#1E293B"), "font": ("Consolas", 7, "bold"), "padx": 3}
+        )
+        self.btn_reset_dials.pack(side=tk.RIGHT)
+
+        self.lbl_ceilings = tk.Label(
+            self.dials,
+            text=format_ceiling_readout(self.core.architect_dial, self.core.shadowsmith_dial),
+            fg="#38BDF8", bg="#0F172A", font=("Consolas", 7), anchor="w"
+        )
+        self.lbl_ceilings.pack(fill=tk.X, pady=(0, 2))
+
         self.scale_arch = self._create_dial(
             "ARCHITECT", 0.2, 2.0, 1.0, 0.1,
-            lambda v: setattr(self.core, "architect_dial", float(v))
+            self._on_architect_dial
         )
         self.scale_shad = self._create_dial(
             "SHADOWSMITH", 0.2, 2.0, 1.0, 0.1,
-            lambda v: setattr(self.core, "shadowsmith_dial", float(v))
+            self._on_shadowsmith_dial
         )
         self.scale_cad = self._create_dial(
             "CADENCE (ms)", 100, 2000, 500, 100,
-            lambda v: setattr(self.core, "cadence_ms", int(float(v)))
+            self._on_cadence_dial
+        )
+        self.scale_alpha = self._create_dial(
+            "IDLE ALPHA", 0.15, 0.95, 0.35, 0.05,
+            self._on_idle_alpha_dial
         )
 
     def _create_dial(self, label: str, min_v: float, max_v: float, def_v: float, res: float, cb) -> tk.Scale:
@@ -710,8 +815,65 @@ class SnappableIronHUD(tk.Tk):
             troughcolor="#1E293B", length=140, showvalue=True, command=cb, font=("Consolas", 7)
         )
         scale.set(def_v)
+        scale.bind("<ButtonRelease-1>", lambda _e: self._save_dock_position())
         scale.pack(side=tk.RIGHT)
         return scale
+
+    def _refresh_ceiling_readout(self) -> None:
+        lbl = self.__dict__.get("lbl_ceilings")
+        core = self.__dict__.get("core")
+        if lbl is not None and core is not None:
+            lbl.configure(
+                text=format_ceiling_readout(
+                    getattr(core, "architect_dial", 1.0),
+                    getattr(core, "shadowsmith_dial", 1.0),
+                )
+            )
+
+    def _on_architect_dial(self, val: Any) -> None:
+        self.core.architect_dial = max(0.2, min(2.0, round(float(val), 2)))
+        self._refresh_ceiling_readout()
+
+    def _on_shadowsmith_dial(self, val: Any) -> None:
+        self.core.shadowsmith_dial = max(0.2, min(2.0, round(float(val), 2)))
+        self._refresh_ceiling_readout()
+
+    def _on_cadence_dial(self, val: Any) -> None:
+        self.core.cadence_ms = max(100, min(2000, int(float(val))))
+
+    def _on_idle_alpha_dial(self, val: Any) -> None:
+        clamped = max(0.15, min(0.95, round(float(val), 2)))
+        self._alpha_idle = clamped
+        # Apply immediately when pointer is outside the HUD bounding box
+        try:
+            x, y = self.winfo_pointerxy()
+            rx, ry = self.winfo_rootx(), self.winfo_rooty()
+            rw, rh = self.winfo_width(), self.winfo_height()
+            inside = (rx <= x < (rx + rw)) and (ry <= y < (ry + rh))
+            if not inside:
+                self._alpha_current = clamped
+                self.attributes("-alpha", clamped)
+        except Exception:
+            pass
+
+    def reset_potentiometers(self) -> None:
+        """Restores Architect, Shadowsmith, Cadence, and Idle Alpha potentiometers to baseline."""
+        self.core.architect_dial = 1.0
+        self.core.shadowsmith_dial = 1.0
+        self.core.cadence_ms = 500
+        self._alpha_idle = 0.35
+
+        if "scale_arch" in self.__dict__:
+            self.scale_arch.set(1.0)
+        if "scale_shad" in self.__dict__:
+            self.scale_shad.set(1.0)
+        if "scale_cad" in self.__dict__:
+            self.scale_cad.set(500)
+        if "scale_alpha" in self.__dict__:
+            self.scale_alpha.set(0.35)
+
+        self._refresh_ceiling_readout()
+        self._save_dock_position()
 
     def _btn_palette(self, fg: str = "#94A3B8", bg: str = "#13171F") -> Dict[str, Any]:
         return {
@@ -799,18 +961,33 @@ class SnappableIronHUD(tk.Tk):
             self.is_collapsed = False
 
     def _apply_preset(self, preset: str) -> None:
-        presets = {
-            "SYS": "ALL_SYSTEM",
-            "DEV": "python.exe",
-            "3D": "blender.exe",
-            "MEDIA": "resolve.exe",
-        }
-        self.target_input.set(presets.get(preset, "ALL_SYSTEM"))
-        self._commit_target()
+        profile = PRESET_PROFILES.get(preset, PRESET_PROFILES["SYS"])
+        target = str(profile["target"])
+        arch = float(profile["architect"])
+        shad = float(profile["shadowsmith"])
+        cad = int(profile["cadence_ms"])
+
+        if "target_input" in self.__dict__:
+            self.target_input.set(target)
+        self.core.target_name = target
+        self.core.architect_dial = arch
+        self.core.shadowsmith_dial = shad
+        self.core.cadence_ms = cad
+
+        if "scale_arch" in self.__dict__:
+            self.scale_arch.set(arch)
+        if "scale_shad" in self.__dict__:
+            self.scale_shad.set(shad)
+        if "scale_cad" in self.__dict__:
+            self.scale_cad.set(cad)
+
+        self._refresh_ceiling_readout()
+        self._save_dock_position()
 
     def _commit_target(self) -> None:
         val = self.target_input.get().strip()
         self.core.target_name = val if val else "ALL_SYSTEM"
+        self._save_dock_position()
 
     def _execute_kill_target(self) -> None:
         target = self.core.target_name
@@ -1041,8 +1218,15 @@ class SnappableIronHUD(tk.Tk):
         # Interactive Target Strip + Kill Button Trigger
         tgt = metrics.get("target", {})
         if tgt.get("found", False):
+            ws_mb = tgt.get("working_set_mb", 0.0)
+            priv_mb = tgt.get("private_bytes_mb")
+            mem_tag = (
+                f"WS:{ws_mb:.0f}MB PRIV:{priv_mb:.0f}MB"
+                if priv_mb is not None
+                else f"WS: {ws_mb}MB"
+            )
             self.lbl_target.configure(
-                text=f"HOOK: {tgt['exe_name']} [{tgt['matched_instances']}x] WS: {tgt['working_set_mb']}MB",
+                text=f"HOOK: {tgt['exe_name']} [{tgt['matched_instances']}x] {mem_tag}",
                 fg="#38BDF8"
             )
             self.btn_kill.pack(side=tk.RIGHT, padx=2)
