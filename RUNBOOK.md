@@ -6,7 +6,7 @@
 
 Base Root: `B:\UniversalIronHUD`
 
-```
+```text
 B:\UniversalIronHUD\
 ├── Launch_HUD.bat                    # Non-blocking launcher (pythonw.exe wrapper)
 ├── Telematry_Validator.py            # Out-of-band CRC32 hardware state validator
@@ -30,6 +30,7 @@ B:\UniversalIronHUD\
 ## 2. Registry, Task Scheduler & Windows API Contracts
 
 ### Task Scheduler Registration
+
 * **Task Name:** `UniversalIronHUD_AutoLaunch`
 * **Trigger:** `AtLogOn` (Current interactive user session)
 * **Execution Target:** `cmd.exe /c ""B:\UniversalIronHUD\Launch_HUD.bat""`
@@ -37,12 +38,14 @@ B:\UniversalIronHUD\
 * **Run Level:** Medium integrity (matches desktop graphical session for per-monitor DPI-v2 compliance)
 
 ### Registry Keys (Implicit & OS Native)
+
 The Iron HUD requires **zero custom registry writes**, running completely dependency-free via standard Win32 kernel calls. If startup execution via Run keys is chosen instead of Task Scheduler, the canonical target path is:
 
 * **Hive:** `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run`
 * **Entry:** `UniversalIronHUD` = `B:\UniversalIronHUD\Launch_HUD.bat`
 
 ### Win32 API Invariants
+
 * **DPI Context:** `SetProcessDpiAwarenessContext(c_void_p(-4))` (`PER_MONITOR_AWARE_V2`) locked prior to Tk initialization.
 * **Surface Attributes:** `WS_EX_TOOLWINDOW (0x80)` and `~WS_EX_APPWINDOW (0x40000)` applied to strip taskbar footprint and Alt+Tab cycling.
 * **Coordinate Mapping:** `MonitorFromWindow(hwnd, 2)` + `GetMonitorInfoW` for dynamic work area (`rcWork`) bounds check across multi-display setups.
@@ -114,6 +117,7 @@ p.shutdown()
 ## 4. Consensus & Throttle Matrix
 
 ### Triad Evaluation Rules
+
 * **Architect Node:** Bounds physical memory usage against strictness factor:
   $$\text{RAM Ceiling} = \frac{85.0\%}{\text{architect\_dial}}$$
 * **Shadowsmith Node:** Bounds CPU usage ($80.0\% / S$), GPU die thermals ($82.0^\circ\text{C} / S$), VRAM allocation ($90.0\% / S$), and evaluates destructive GPU throttle reasons via $O(1)$ set intersection (`active_throttle_flags & DESTRUCTIVE_THROTTLE_REASONS`).
@@ -155,14 +159,15 @@ The NVIDIA Management Library (`nvmlDeviceGetCurrentClocksThrottleReasons`) outp
 ## 6. Triad Consensus Truth Table & Circuit Logic
 
 Triad consensus operates via democratic 3-node voting:
-- **$A$** = Architect Node (RAM / PageFile bound)
-- **$S$** = Shadowsmith Node (CPU load / GPU thermals / VRAM / Hardware throttles)
-- **$R$** = Arbiter Node (Compound pressure resolver)
 
-$$\text{Verdict} = \begin{cases} 
-\text{PANIC} & \text{if } (A + S + R) \ge 2 \\ 
-\text{WARN} & \text{if } (A + S + R) = 1 \\ 
-\text{NOMINAL} & \text{if } (A + S + R) = 0 
+* **$A$** = Architect Node (RAM / PageFile bound)
+* **$S$** = Shadowsmith Node (CPU load / GPU thermals / VRAM / Hardware throttles)
+* **$R$** = Arbiter Node (Compound pressure resolver)
+
+$$\text{Verdict} = \begin{cases}
+\text{PANIC} & \text{if } (A + S + R) \ge 2 \\
+\text{WARN} & \text{if } (A + S + R) = 1 \\
+\text{NOMINAL} & \text{if } (A + S + R) = 0
 \end{cases}$$
 
 ### Complete Consensus Truth Table
@@ -179,6 +184,7 @@ $$\text{Verdict} = \begin{cases}
 | **7** | 1 | 1 | 1 | 3 | **`PANIC`** | `TRIAD: PANIC TRIP [A:1 S:1 R:1]` | Crimson (`#F43F5E`) |
 
 ### Circuit Properties & Invariants
+
 1. **Quorum Requirement**: Exactly 2 or more affirmative votes ($A + S + R \ge 2$) are strictly required to enter `PANIC`.
 2. **False-Positive Immunity**: A single isolated spike in CPU, RAM, or a transient hardware throttle cannot trip `PANIC` on its own ($0 + 1 + 0 = 1 \implies \text{WARN}$).
 3. **Compound Lock**: Because the Arbiter evaluates compound conditions:
@@ -190,15 +196,16 @@ $$\text{Verdict} = \begin{cases}
 ## 7. Multi-Monitor Coordinate Topology & Global Hotkey Hook
 
 ### Physical Display Boundary Topology
+
 The HUD dynamically resolves all attached physical monitors using `EnumDisplayMonitors` combined with `GetMonitorInfoW` to map valid desktop work areas (`rcWork`):
-- **Display 0 (Primary)**: WorkArea `(0, 0, 1366, 768)`
-- **Display 1 (Secondary)**: WorkArea `(-301, -1080, 1619, 0)`
+
+* **Display 0 (Primary)**: WorkArea `(0, 0, 1366, 768)`
+* **Display 1 (Secondary)**: WorkArea `(-301, -1080, 1619, 0)`
 
 During window drag operations, `_on_drag` iterates across all detected monitor workareas. If the window's span intersects an adjacent display, edges clamp tightly to each monitor's respective coordinate boundary ($< 25\text{px}$ threshold) without coordinate drift or multi-DPI blur.
 
 ### Global Asynchronous Hotkey Toggle Hook
-- **Key Binding:** `Alt + ` ` (Grave Accent / Tilde — `VK_OEM_3` `0xC0` with `MOD_ALT` `0x0001` | `MOD_NOREPEAT` `0x4000`)
-- **Hook Mechanism:** Registered on a dedicated daemon thread via `user32.RegisterHotKey` with message dispatch pump (`GetMessageW` / `TranslateMessage` / `DispatchMessageW`).
-- **State Transition:** Toggles window visibility between `withdraw()` and `deiconify()` via thread-safe `after_idle(self.toggle_visibility)`. When unhiding, reinstates `-topmost` and `WS_EX_TOOLWINDOW` styles, keeping the taskbar and Alt+Tab queue clean.
 
-
+* **Key Binding:** `Alt+Grave` (Grave Accent / Tilde — `VK_OEM_3` `0xC0` with `MOD_ALT` `0x0001` | `MOD_NOREPEAT` `0x4000`)
+* **Hook Mechanism:** Registered on a dedicated daemon thread via `user32.RegisterHotKey` with message dispatch pump (`GetMessageW` / `TranslateMessage` / `DispatchMessageW`) and 120 ms monotonic debounce.
+* **State Transition:** Toggles window visibility between `withdraw()` and `deiconify()` via thread-safe `after_idle(self.toggle_visibility)`. When unhiding, reinstates `-topmost` and `WS_EX_TOOLWINDOW` styles, keeping the taskbar and Alt+Tab queue clean.

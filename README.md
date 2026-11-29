@@ -13,13 +13,13 @@ A standalone, ephemeral, zero-dependency Windows system instrument, hardware HUD
 - **Dynamic Hover Opacity**: Smooth non-blocking alpha interpolation (`0.35` resting idle $\leftrightarrow$ `0.95` active hover) with child-widget pointer bounds verification.
 - **DPI-v2 Awareness**: Bootstrapped via `SetProcessDpiAwarenessContext(-4)` (`PER_MONITOR_AWARE_V2`) before Tkinter initializes.
 - **Taskbar Suppression**: Applies `WS_EX_TOOLWINDOW (0x80)` and strips `WS_EX_APPWINDOW (0x40000)` to remove the window from the taskbar and Alt+Tab queue.
-- **Magnetic Snapping & Global Hotkey**: 25px edge threshold across multi-monitor work areas (`rcWork`) and 120 ms debounced `Alt + ` ` (`VK_OEM_3`) global visibility toggle with deterministic `WM_QUIT` teardown.
+- **Magnetic Snapping & Global Hotkey**: 25px edge threshold across multi-monitor work areas (`rcWork`) and 120 ms debounced `Alt+Grave` (`VK_OEM_3` / `0xC0`) global visibility toggle with deterministic `WM_QUIT` teardown.
 
 ---
 
 ## Topology
 
-```
+```text
 B:\UniversalIronHUD\
 ├── Launch_HUD.bat                    # Non-blocking launcher (pythonw.exe wrapper)
 ├── README.md                         # Architecture, spec, and consensus matrix
@@ -86,6 +86,7 @@ B:\
 ## Operational Commands
 
 ### Launch & Inspect Health
+
 ```powershell
 # Launch windowless HUD
 Start-Process -FilePath "B:\UniversalIronHUD\Launch_HUD.bat"
@@ -106,6 +107,7 @@ Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
 ```
 
 ### Out-of-Band NVML Diagnostics
+
 ```powershell
 python -c @"
 import sys; sys.path.insert(0, r'B:\UniversalIronHUD')
@@ -122,6 +124,7 @@ p.shutdown()
 ```
 
 ### Scheduled Task Auto-Launch Management
+
 ```powershell
 # Register at logon
 .\scripts\Register_HUD_Logon.ps1
@@ -134,6 +137,7 @@ Unregister-ScheduledTask -TaskName "UniversalIronHUD_AutoLaunch" -Confirm:$false
 ```
 
 ### Validation & Test Suite (Python 3.12+)
+
 ```powershell
 # Compile-check all modules under strict dev/error flags
 python -X dev -W error -m py_compile ui\snappable_iron_hud.py core\iron_gateway_core.py core\nvml_probe.py core\spartan_ctypes_reader.py core\triad_prefetch_medium.py Telematry_Validator.py
