@@ -37,6 +37,18 @@ RING_IDX_STRUCT = struct.Struct(RING_IDX_FMT)
 FRAME_SIZE = FRAME_STRUCT.size  # 32 bytes
 
 
+def verify_frame_crc(frame: bytes | bytearray | memoryview) -> bool:
+    """Verifies exact 32-byte TCIP frame length and little-endian unsigned IEEE CRC32."""
+    if not isinstance(frame, (bytes, bytearray, memoryview)):
+        return False
+    raw = frame if isinstance(frame, memoryview) else memoryview(frame)
+    if raw.nbytes != FRAME_SIZE:
+        return False
+    expected = zlib.crc32(raw[:28]) & 0xFFFFFFFF
+    actual = int(CRC_STRUCT.unpack_from(raw, 28)[0])
+    return actual == expected
+
+
 class Chamber(IntEnum):
     ARCHITECT = 0
     SHADOWSMITH = 1
@@ -245,22 +257,41 @@ class SharedMemoryRing:
 
     HEADER_SIZE = 8
 
-    def __init__(self, name: str, capacity: int = TCIP_RING_CAPACITY, create: bool = True) -> None:
+    def __init__(
+        self,
+        name: str,
+        capacity: int = TCIP_RING_CAPACITY,
+        create: bool = True,
+        read_only: bool | None = None,
+    ) -> None:
+        self._closed = True
+        self._unlinked = False
         if capacity <= 0:
             raise ValueError(f"Ring capacity must be positive, got {capacity}")
         self.name = name
         self.capacity = capacity
-        self.read_only = not create
-        self._closed = False
-        self._unlinked = False
+        self.read_only = (not create) if read_only is None else bool(read_only)
         total_bytes = self.HEADER_SIZE + (capacity * FRAME_SIZE)
-        self.shm = shared_memory.SharedMemory(name=name, create=create, size=total_bytes)
-        if self.shm.size < total_bytes:
-            self.shm.close()
-            self._closed = True
-            raise ValueError(f"SharedMemory size {self.shm.size} < required {total_bytes} bytes")
-        if create and self.shm.buf is not None:
-            RING_IDX_STRUCT.pack_into(self.shm.buf, 0, 0)
+        self.shm = shared_memory.SharedMemory(
+            name=name,
+            create=create,
+            size=total_bytes if create else 0,
+        )
+        self._closed = False
+        try:
+            if self.shm.size < total_bytes:
+                raise ValueError(f"SharedMemory size {self.shm.size} < required {total_bytes} bytes")
+            if create and self.shm.buf is not None:
+                RING_IDX_STRUCT.pack_into(self.shm.buf, 0, 0)
+        except BaseException:
+            self.close(unlink=create)
+            raise
+
+    @property
+    def write_idx(self) -> int:
+        if self._closed or self.shm.buf is None:
+            raise RuntimeError("SharedMemory buffer is closed")
+        return int(RING_IDX_STRUCT.unpack_from(self.shm.buf, 0)[0])
 
     def publish(self, medium: RecursivePrefetchMedium) -> int:
         if self.read_only:

@@ -22,6 +22,7 @@ from .triad_prefetch_medium import (
     TCIP_RING_CAPACITY,
     TCIP_RING_NAME,
     TcipFrame,
+    verify_frame_crc,
 )
 
 __all__ = [
@@ -42,4 +43,5 @@ __all__ = [
     "read_system_memory",
     "terminate_target_processes",
     "trim_current_working_set",
+    "verify_frame_crc",
 ]

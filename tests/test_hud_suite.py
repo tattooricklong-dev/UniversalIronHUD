@@ -44,11 +44,16 @@ from core.spartan_ctypes_reader import (
     Win32SpartanReader,
 )
 from core.triad_prefetch_medium import (
+    CRC_STRUCT,
     Chamber,
+    FRAME_FMT,
     FRAME_SIZE,
+    FRAME_STRUCT,
+    HEADER_STRUCT,
     RecursivePrefetchMedium,
     SharedMemoryRing,
     TCIP_RING_NAME,
+    verify_frame_crc,
 )
 from ui.snappable_iron_hud import (
     PRESET_PROFILES,
@@ -700,6 +705,41 @@ class TestPotentiometerAndPresets(unittest.TestCase):
                 self.assertIsNone(reader.read_telemetry())
             finally:
                 reader.close()
+
+    def test_tcip_wire_layout_and_verify_frame_crc(self) -> None:
+        import array
+
+        self.assertEqual(FRAME_FMT, "<I Bb4s Bb4s Bb4s 6s I")
+        self.assertEqual(FRAME_STRUCT.size, 32)
+        self.assertEqual(HEADER_STRUCT.size, 28)
+        self.assertEqual(CRC_STRUCT.size, 4)
+
+        # Find a frame whose unsigned CRC32 has MSB set (>= 0x80000000)
+        medium = RecursivePrefetchMedium(invariant_seed="WIRE-AUDIT")
+        frame = b""
+        for i in range(64):
+            medium.pulse(Chamber.ARCHITECT, f"wire:probe:{i}", 50, f"slot_{i}")
+            candidate = medium.pack_binary()
+            if CRC_STRUCT.unpack_from(candidate, 28)[0] >= 0x80000000:
+                frame = candidate
+                break
+        self.assertEqual(len(frame), 32)
+        self.assertTrue(verify_frame_crc(frame))
+        self.assertTrue(verify_frame_crc(bytearray(frame)))
+        self.assertTrue(verify_frame_crc(memoryview(frame)))
+
+        # Reject short, oversize, tampered header, tampered CRC, multi-byte itemsize spoof, and non-bytes
+        self.assertFalse(verify_frame_crc(frame[:31]))
+        self.assertFalse(verify_frame_crc(frame + b"\x00"))
+        for offset in (0, 5, 16, 27, 28, 31):
+            bad = bytearray(frame)
+            bad[offset] ^= 0x01
+            self.assertFalse(verify_frame_crc(bad))
+
+        wide_view = memoryview(array.array("I", [0] * 32))  # len == 32 items, nbytes == 128
+        self.assertEqual(len(wide_view), 32)
+        self.assertFalse(verify_frame_crc(wide_view))
+        self.assertFalse(verify_frame_crc("not-bytes"))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
