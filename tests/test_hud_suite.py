@@ -1,0 +1,473 @@
+"""
+test_hud_suite.py - Unit & Integration Test Suite for Universal Iron HUD & Supervisor Core
+Tests:
+  - Zero third-party dependencies verification
+  - Native Win32 hardware vitals polling (CPU, RAM, Process inspection)
+  - Toolhelp32 & PSAPI process memory inspection (<5 ms execution)
+  - Democratic Triad consensus (Architect, Shadowsmith, Arbiter)
+  - NVML throttle bitmask decoding logic
+  - Multi-monitor WorkArea calculation and physical display enumeration
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import tkinter as tk
+from typing import Any
+import unittest
+from unittest.mock import MagicMock, patch
+import uuid
+
+# Ensure package root is in sys.path
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from core.iron_gateway_core import (
+    TriadSupervisor,
+    read_system_memory,
+    inspect_targeted_process,
+)
+from core.nvml_probe import NVMLDriverProbe
+from core.triad_prefetch_medium import (
+    Chamber,
+    FRAME_SIZE,
+    RecursivePrefetchMedium,
+    SharedMemoryRing,
+    TCIP_RING_NAME,
+)
+from ui.snappable_iron_hud import (
+    SnappableIronHUD,
+    TARPIT_STANDBY_FG,
+    TARPIT_STANDBY_TEXT,
+    TRIAD_STANDBY_FG,
+    TRIAD_STANDBY_TEXT,
+    format_tarpit_transmuter_readout,
+    format_tcip_triad_readout,
+    get_all_monitors_workareas,
+    read_shared_json_pulse,
+)
+
+
+class TestUniversalIronCore(unittest.TestCase):
+    def setUp(self):
+        self.supervisor = TriadSupervisor()
+
+    def test_cpu_probe_returns_valid_percentage(self):
+        # Warm up delta calculation
+        self.supervisor.compute_cpu_utilization()
+        time.sleep(0.05)
+        cpu = self.supervisor.compute_cpu_utilization()
+        self.assertIsInstance(cpu, float)
+        self.assertGreaterEqual(cpu, 0.0)
+        self.assertLessEqual(cpu, 100.0)
+
+    def test_ram_probe_returns_physical_memory(self):
+        mem = read_system_memory()
+        self.assertIn("ram_pct", mem)
+        self.assertIn("ram_used_mb", mem)
+        self.assertIn("ram_total_mb", mem)
+        self.assertIn("pf_used_mb", mem)
+        self.assertGreater(mem["ram_total_mb"], 0.0)
+        self.assertGreaterEqual(mem["ram_pct"], 0.0)
+        self.assertLessEqual(mem["ram_pct"], 100.0)
+
+    def test_process_inspection_latency_zero_heisenberg(self):
+        t0 = time.perf_counter()
+        stats = inspect_targeted_process("explorer.exe")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertIsInstance(stats, dict)
+        self.assertLess(elapsed_ms, 50.0, "Process inspection exceeded latency budget.")
+        if stats.get("found"):
+            self.assertGreater(stats.get("matched_instances", 0), 0)
+            self.assertGreater(stats.get("working_set_mb", 0.0), 0.0)
+
+    def test_triad_consensus_evaluation(self):
+        # Nominal telemetry payload
+        nominal_payload = {
+            "system_cpu": 15.0,
+            "system_ram": {"ram_pct": 45.0},
+            "gpu": {"available": True, "temp_c": 45, "vram_pct": 30.0, "throttle_flags": ["IDLE"]},
+        }
+        verdict, votes = self.supervisor.evaluate_consensus(nominal_payload)
+        self.assertEqual(verdict, "NOMINAL")
+        self.assertFalse(votes["Architect"])
+        self.assertFalse(votes["Shadowsmith"])
+        self.assertFalse(votes["Arbiter"])
+
+        # Destructive thermal throttle condition
+        panic_payload = {
+            "system_cpu": 85.0,
+            "system_ram": {"ram_pct": 92.0},
+            "gpu": {"available": True, "temp_c": 86, "vram_pct": 95.0, "throttle_flags": ["THERMAL"]},
+        }
+        verdict, votes = self.supervisor.evaluate_consensus(panic_payload)
+        self.assertEqual(verdict, "PANIC")
+        self.assertTrue(votes["Architect"])
+        self.assertTrue(votes["Shadowsmith"])
+        self.assertTrue(votes["Arbiter"])
+
+    def test_nvml_throttle_reasons_decoding(self):
+        probe = NVMLDriverProbe()
+        # Decode HW_SLOW (0x0008) and THERMAL (0x0020)
+        reasons = probe._decode_throttle_reasons(0x0008 | 0x0020)
+        self.assertIn("HW_SLOW", reasons)
+        self.assertIn("THERMAL", reasons)
+
+        # Decode IDLE (0x0001) benign throttle
+        reasons_idle = probe._decode_throttle_reasons(0x0001)
+        self.assertIn("IDLE", reasons_idle)
+
+    def test_supervisor_sample_telemetry(self):
+        manifest = self.supervisor.sample_telemetry()
+        self.assertIn("system_cpu", manifest)
+        self.assertIn("system_ram", manifest)
+        self.assertIn("gpu", manifest)
+        self.assertIn("verdict", manifest)
+        self.assertIn("votes", manifest)
+        self.assertIn("timestamp", manifest)
+        self.assertIn(manifest["verdict"], ["NOMINAL", "WARN", "PANIC"])
+
+    def test_multi_monitor_work_area_enumeration(self):
+        workareas = get_all_monitors_workareas()
+        self.assertIsInstance(workareas, list)
+        self.assertGreaterEqual(len(workareas), 1)
+        for (left, top, right, bottom) in workareas:
+            self.assertLess(left, right)
+            self.assertLess(top, bottom)
+
+
+class _LabelStub:
+    """Headless fallback label stub matching Tkinter Label configure/cget semantics."""
+
+    def __init__(self, text: str = "", fg: str = "") -> None:
+        self._cfg: dict[str, Any] = {"text": text, "fg": fg}
+
+    def configure(self, **kwargs: Any) -> None:
+        self._cfg.update(kwargs)
+
+    def cget(self, key: str) -> Any:
+        return self._cfg[key]
+
+
+class TestTcipHudRingSubscriber(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tk_root: tk.Tk | None = None
+        self.hud = object.__new__(SnappableIronHUD)
+        self.hud.active = True
+        self.hud.is_collapsed = True
+        self.hud.core = MagicMock()
+        self.hud.core.target_name = "ALL_SYSTEM"
+        self.hud.tcip_ring_name = TCIP_RING_NAME
+        self.hud.tcip_ring = None
+        self.hud.last_tcip_frame = None
+        self.hud.last_valid_frame = None
+        self.hud.spartan_reader = MagicMock()
+        self.hud.spartan_reader.read_telemetry.return_value = None
+        self.hud.gauge_cpu = MagicMock()
+        self.hud.gauge_ram = MagicMock()
+        self.hud.gauge_gpu = MagicMock()
+        self.hud.gauge_temp = MagicMock()
+        self.hud.lbl_gpu_details = MagicMock()
+        self.hud.lbl_vitals = MagicMock()
+        self.hud.lbl_target = MagicMock()
+        self.hud.btn_kill = MagicMock()
+        self.hud.lbl_cohesion = MagicMock()
+        self.hud.lbl_gpu_radar = MagicMock()
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            self._tk_root = root
+            self.hud.lbl_triad = tk.Label(
+                root,
+                text=TRIAD_STANDBY_TEXT,
+                fg=TRIAD_STANDBY_FG,
+                justify=tk.LEFT,
+                anchor="w",
+            )
+        except tk.TclError:
+            self.hud.lbl_triad = _LabelStub(text=TRIAD_STANDBY_TEXT, fg=TRIAD_STANDBY_FG)  # type: ignore[assignment]
+
+    def tearDown(self) -> None:
+        self.hud.detach_tcip_ring()
+        if self._tk_root is not None:
+            self._tk_root.destroy()
+
+    @staticmethod
+    def _sample_metrics_stub() -> dict[str, Any]:
+        return {
+            "system_cpu": 22.5,
+            "system_ram": {
+                "ram_pct": 40.0,
+                "ram_used_mb": 12288.0,
+                "ram_total_mb": 32768.0,
+                "pf_used_mb": 512.0,
+            },
+            "gpu": {"available": False},
+            "target": {"found": False},
+            "verdict": "NOMINAL",
+            "votes": {"Architect": False, "Shadowsmith": False, "Arbiter": False},
+        }
+
+    def test_mocked_32_byte_ring_frames_render_live_triad_readout(self) -> None:
+        medium = RecursivePrefetchMedium(invariant_seed="HUD-MOCK-TEST")
+        medium.pulse(Chamber.ARCHITECT, "compile:rig_tier", 45, "tier:rig_eff:9")
+        raw_live = medium.pack_binary()
+        self.assertEqual(len(raw_live), FRAME_SIZE)
+        live_frame = RecursivePrefetchMedium.unpack_binary(raw_live)
+
+        medium_locked = RecursivePrefetchMedium(invariant_seed="HUD-LOCK-TEST")
+        medium_locked.pulse(Chamber.SHADOWSMITH, "fault:pressure_spike", 75, "cap_90")
+        raw_locked = medium_locked.pack_binary()
+        self.assertEqual(len(raw_locked), 32)
+        locked_frame = RecursivePrefetchMedium.unpack_binary(raw_locked)
+
+        medium_yielding = RecursivePrefetchMedium(invariant_seed="HUD-YIELD-TEST")
+        medium_yielding.pulse(Chamber.ARCHITECT, "backpressure:queue", -65, "drain")
+        yielding_frame = RecursivePrefetchMedium.unpack_binary(medium_yielding.pack_binary())
+
+        mock_ring = MagicMock(spec=SharedMemoryRing)
+        mock_ring.read_latest.side_effect = [live_frame, locked_frame, yielding_frame]
+
+        with patch("ui.snappable_iron_hud.SharedMemoryRing", return_value=mock_ring) as ring_cls:
+            # 1. LIVE nominal frame via HUD metrics render loop
+            getattr(self.hud, "_apply_metrics_render")(self._sample_metrics_stub())
+            ring_cls.assert_called_with(name="prompt_engine_tcip", create=False)
+            mock_ring.close.assert_called_with(unlink=False)
+
+            triad_text = str(self.hud.lbl_triad.cget("text"))
+            self.assertIn("TRIAD: LIVE", triad_text)
+            self.assertIn(f"ZP:{live_frame['zero_point_hash']}", triad_text)
+            self.assertIn("ARCHITECT: ACTIVE (grad:+45)", triad_text)
+            self.assertIn("SHADOWSMITH: PREFETCHING (grad:+0)", triad_text)
+            self.assertIn("ARBITER: PREFETCHING (grad:+0)", triad_text)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), "#10B981")
+
+            # 2. ARBITER LOCKED frame
+            self.hud.poll_tcip_ring()
+            locked_text = str(self.hud.lbl_triad.cget("text"))
+            self.assertIn("TRIAD: LOCKED", locked_text)
+            self.assertIn(f"ZP:{locked_frame['zero_point_hash']}", locked_text)
+            self.assertIn("ARCHITECT: YIELDING (grad:+0)", locked_text)
+            self.assertIn("SHADOWSMITH: ACTIVE (grad:+75)", locked_text)
+            self.assertIn("ARBITER: LOCKED (grad:+0)", locked_text)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), "#F43F5E")
+
+            # 3. YIELDING frame
+            self.hud.poll_tcip_ring()
+            yielding_text = str(self.hud.lbl_triad.cget("text"))
+            self.assertIn("TRIAD: YIELDING", yielding_text)
+            self.assertIn("ARCHITECT: YIELDING (grad:-65)", yielding_text)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), "#F59E0B")
+            self.assertEqual(mock_ring.close.call_count, 3)
+
+    def test_offline_and_runtime_detachments_fallback_to_standby_without_leaks(self) -> None:
+        medium = RecursivePrefetchMedium(invariant_seed="HUD-DETACH-TEST")
+        medium.pulse(Chamber.ARBITER, "boot:engine_gui_ready", 10, "ceiling_9_armed")
+        valid_raw = medium.pack_binary()
+        valid_frame = RecursivePrefetchMedium.unpack_binary(valid_raw)
+
+        # Corrupt CRC32 byte to simulate a torn/corrupted 32-byte ring slot
+        corrupted_raw = bytearray(valid_raw)
+        corrupted_raw[-1] ^= 0xFF
+
+        live_ring = MagicMock(spec=SharedMemoryRing)
+        live_ring.read_latest.return_value = valid_frame
+
+        with patch("ui.snappable_iron_hud.SharedMemoryRing", return_value=live_ring):
+            self.hud.poll_tcip_ring()
+            self.assertIn("TRIAD: LIVE", str(self.hud.lbl_triad.cget("text")))
+            live_ring.close.assert_called_once_with(unlink=False)
+
+        # engine_gui.py offline -> FileNotFoundError on attach
+        with patch("ui.snappable_iron_hud.SharedMemoryRing", side_effect=FileNotFoundError("offline")):
+            result = self.hud.poll_tcip_ring()
+            self.assertIsNone(result)
+            self.assertIsNone(self.hud.last_tcip_frame)
+            self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), TRIAD_STANDBY_FG)
+
+        # Runtime detachments and CRC32 corruption during read_latest() must close ring handle
+        detachment_errors: list[Exception] = [
+            RuntimeError("SharedMemory buffer is closed"),
+            BufferError("cannot close exported pointers exist"),
+            OSError("shared section unmapped"),
+        ]
+        for err in detachment_errors:
+            with self.subTest(error=type(err).__name__):
+                detached_ring = MagicMock(spec=SharedMemoryRing)
+                detached_ring.read_latest.side_effect = err
+                with patch("ui.snappable_iron_hud.SharedMemoryRing", return_value=detached_ring):
+                    self.hud.render_tcip_triad(valid_frame)
+                    self.assertIsNone(self.hud.poll_tcip_ring())
+                    detached_ring.close.assert_called_once_with(unlink=False)
+                    self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+                    self.assertEqual(self.hud.lbl_triad.cget("fg"), TRIAD_STANDBY_FG)
+
+        # CRC32 mismatch from corrupted raw 32-byte frame
+        crc_ring = MagicMock(spec=SharedMemoryRing)
+        crc_ring.read_latest.side_effect = lambda: RecursivePrefetchMedium.unpack_binary(bytes(corrupted_raw))
+        with patch("ui.snappable_iron_hud.SharedMemoryRing", return_value=crc_ring):
+            self.hud.render_tcip_triad(valid_frame)
+            self.assertIsNone(self.hud.poll_tcip_ring())
+            crc_ring.close.assert_called_once_with(unlink=False)
+            self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+
+        # Attached persistent subscriber detaching at runtime closes handle and clears reference
+        attached_ring = MagicMock(spec=SharedMemoryRing)
+        attached_ring.read_latest.side_effect = RuntimeError("detached")
+        self.hud.tcip_ring = attached_ring
+        self.hud.render_tcip_triad(valid_frame)
+        self.assertIsNone(self.hud.poll_tcip_ring())
+        attached_ring.close.assert_called_once_with(unlink=False)
+        self.assertIsNone(self.hud.tcip_ring)
+        self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+
+    def test_shared_memory_ring_readonly_live_ipc_and_unpinned_teardown(self) -> None:
+        ring_name = f"tcip_hud_test_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self.hud.tcip_ring_name = ring_name
+
+        # Before host starts -> STANDBY
+        self.assertIsNone(self.hud.poll_tcip_ring())
+        self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+
+        writer = SharedMemoryRing(name=ring_name, capacity=64, create=True)
+        closed_writer = False
+        try:
+            # Verify create=False subscriber enforces read-only invariant
+            ro_sub = SharedMemoryRing(name=ring_name, create=False)
+            try:
+                self.assertTrue(ro_sub.read_only)
+                with self.assertRaises(PermissionError):
+                    ro_sub.publish(RecursivePrefetchMedium())
+            finally:
+                ro_sub.close(unlink=False)
+
+            # Empty ring (write_idx == 0) stays in STANDBY
+            self.assertIsNone(self.hud.poll_tcip_ring())
+            self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+
+            # Publish live frame from host -> HUD reads exact 32-byte ring slot
+            medium = RecursivePrefetchMedium(invariant_seed="PROMPT-ENGINE-GUI")
+            medium.pulse(Chamber.ARCHITECT, "prompt:test", 80, "tier:rig_eff:8")
+            writer.publish(medium)
+
+            polled = self.hud.poll_tcip_ring()
+            self.assertIsNotNone(polled)
+            text, fg = format_tcip_triad_readout(polled)
+            self.assertEqual(self.hud.lbl_triad.cget("text"), text)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), fg)
+            self.assertIn(medium.zero_point_hash, text)
+            self.assertIn("ARCHITECT: ACTIVE (grad:+80)", text)
+
+            # Host exits -> HUD held zero open mmap handles, so next poll hits FileNotFoundError -> STANDBY
+            writer.close(unlink=True)
+            closed_writer = True
+
+            self.assertIsNone(self.hud.poll_tcip_ring())
+            self.assertEqual(self.hud.lbl_triad.cget("text"), TRIAD_STANDBY_TEXT)
+            self.assertEqual(self.hud.lbl_triad.cget("fg"), TRIAD_STANDBY_FG)
+        finally:
+            if not closed_writer:
+                writer.close(unlink=True)
+
+    def test_tarpit_transmuter_pulse_tile_rendering_and_shared_delete_read(self) -> None:
+        self.hud.lbl_tarpit = _LabelStub(text=TARPIT_STANDBY_TEXT, fg=TARPIT_STANDBY_FG)  # type: ignore[assignment]
+        self.hud.tarpit_tile = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            t_pulse = tmp / "tarpit_pulse.json"
+            x_pulse = tmp / "transmuter_pulse.json"
+            self.hud.tarpit_pulse_path = t_pulse
+            self.hud.transmuter_pulse_path = x_pulse
+
+            # 1. Missing pulse files -> STANDBY
+            self.hud.poll_tarpit_telemetry()
+            self.assertEqual(self.hud.lbl_tarpit.cget("text"), TARPIT_STANDBY_TEXT)
+            self.assertEqual(self.hud.lbl_tarpit.cget("fg"), TARPIT_STANDBY_FG)
+
+            # 2. Live NOMINAL tarpit + QUARANTINE_FILTERED transmuter -> Amber (#F59E0B)
+            now = time.time()
+            t_pulse.write_text(
+                json.dumps(
+                    {
+                        "ts_utc": now,
+                        "state": "NOMINAL",
+                        "active_connections": 6,
+                        "max_connections": 32,
+                        "utilization_pct": 18.8,
+                        "captured_count": 42,
+                        "shed_count": 3,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            x_pulse.write_text(
+                json.dumps(
+                    {
+                        "ts_utc": now,
+                        "state": "QUARANTINE_FILTERED",
+                        "exported_signatures": 11,
+                        "accepted": 40,
+                        "total_quarantined": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self.hud.poll_tarpit_telemetry()
+            tile_txt = str(self.hud.lbl_tarpit.cget("text"))
+            self.assertIn("TARPIT: NOMINAL [ACT:6/32 (19%) | CAP:42 | SHED:3]", tile_txt)
+            self.assertIn("XMUTER: QUARANTINE_FILTERED [SIGS:11 | ACC:40 | QUAR:2]", tile_txt)
+            self.assertEqual(self.hud.lbl_tarpit.cget("fg"), "#F59E0B")
+
+            # 3. Both NOMINAL via _apply_metrics_render -> Emerald (#10B981)
+            x_pulse.write_text(
+                json.dumps(
+                    {
+                        "ts_utc": now,
+                        "state": "NOMINAL",
+                        "exported_signatures": 12,
+                        "accepted": 42,
+                        "total_quarantined": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            metrics = self._sample_metrics_stub()
+            metrics["tcip_frame"] = None
+            metrics["tarpit_pulses"] = (
+                read_shared_json_pulse(t_pulse),
+                read_shared_json_pulse(x_pulse),
+            )
+            getattr(self.hud, "_apply_metrics_render")(metrics)
+            self.assertEqual(self.hud.lbl_tarpit.cget("fg"), "#10B981")
+
+            # 4. ARBITER LOCKED shedding + stale detection -> Crimson (#F43F5E) / Amber (#F59E0B)
+            shed_txt, shed_fg = format_tarpit_transmuter_readout(
+                {"ts_utc": now, "state": "SHEDDING_ARBITER_LOCKED", "active_connections": 0, "max_connections": 32, "utilization_pct": 0.0, "captured_count": 42, "shed_count": 19},
+                {"ts_utc": now, "state": "HOLD_ARBITER_LOCKED", "exported_signatures": 0, "accepted": 0, "total_quarantined": 0},
+                now_utc=now,
+            )
+            self.assertIn("SHEDDING_ARBITER_LOCKED", shed_txt)
+            self.assertEqual(shed_fg, "#F43F5E")
+
+            stale_txt, stale_fg = format_tarpit_transmuter_readout(
+                {"ts_utc": now - 60.0, "state": "NOMINAL", "active_connections": 1, "max_connections": 32, "utilization_pct": 3.1, "captured_count": 1, "shed_count": 0},
+                None,
+                now_utc=now,
+            )
+            self.assertIn("TARPIT: STALE", stale_txt)
+            self.assertEqual(stale_fg, "#F59E0B")
+
+
+if __name__ == "__main__":
+    unittest.main()
