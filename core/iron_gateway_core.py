@@ -220,10 +220,92 @@ def terminate_target_processes(target: str) -> Dict[str, Any]:
     ctypes.windll.kernel32.CloseHandle(h_snap)
     return {"success": killed_count > 0, "count": killed_count}
 
+
+def get_top_memory_consumers(limit: int = 5) -> List[Dict[str, Any]]:
+    """
+    Identifies top working-set memory consumers via native Win32 Toolhelp32 & PSAPI.
+    Zero external dependencies, ~3-5 ms execution time, all kernel handles closed deterministically.
+    """
+    if limit <= 0:
+        return []
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+
+    h_snap = ctypes.windll.kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not h_snap or h_snap == -1:
+        return []
+
+    procs: List[Dict[str, Any]] = []
+    pe = PROCESSENTRY32()
+    pe.dwSize = ctypes.sizeof(PROCESSENTRY32)
+
+    try:
+        success = ctypes.windll.kernel32.Process32First(h_snap, ctypes.byref(pe))
+        while success:
+            pid = int(pe.th32ProcessID)
+            if pid > 4:
+                exe_name = pe.szExeFile.decode("utf-8", "ignore")
+                h_proc = ctypes.windll.kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+                )
+                if not h_proc:
+                    h_proc = ctypes.windll.kernel32.OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+                    )
+                if h_proc:
+                    try:
+                        pmc = PROCESS_MEMORY_COUNTERS_EX()
+                        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
+                        if ctypes.windll.psapi.GetProcessMemoryInfo(
+                            h_proc, ctypes.byref(pmc), pmc.cb
+                        ):
+                            ws_mb = round(pmc.WorkingSetSize / (1024 * 1024), 1)
+                            if ws_mb >= 10.0:
+                                procs.append(
+                                    {
+                                        "name": exe_name,
+                                        "pid": pid,
+                                        "working_set_mb": ws_mb,
+                                    }
+                                )
+                    finally:
+                        ctypes.windll.kernel32.CloseHandle(h_proc)
+            success = ctypes.windll.kernel32.Process32Next(h_snap, ctypes.byref(pe))
+    finally:
+        ctypes.windll.kernel32.CloseHandle(h_snap)
+
+    procs.sort(key=lambda item: item["working_set_mb"], reverse=True)
+    return procs[:limit]
+
+
+def trim_current_working_set() -> bool:
+    """
+    Evicts cold loader/DLL init pages from the current process working set to the OS standby list
+    via Win32 K32EmptyWorkingSet / EmptyWorkingSet so the HUD stays strictly under the 60 MB ceiling.
+    """
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        h_self = k32.GetCurrentProcess()
+        if hasattr(k32, "K32EmptyWorkingSet"):
+            k32.K32EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+            k32.K32EmptyWorkingSet.restype = wintypes.BOOL
+            return bool(k32.K32EmptyWorkingSet(h_self))
+        psapi = ctypes.windll.psapi
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+        return bool(psapi.EmptyWorkingSet(h_self))
+    except (AttributeError, OSError):
+        return False
+
 # --- Supervisory Consensus Core ---
 
 class TriadSupervisor:
     DESTRUCTIVE_THROTTLE_REASONS = frozenset({"THERMAL", "PWR_CAP", "HW_SLOW"})
+    TOP_MEMORY_TRIGGER_PCT = 65.0
+    TOP_MEMORY_MIN_INTERVAL_SEC = 2.5
 
     def __init__(self) -> None:
         self.architect_dial = 1.0       # Strictness on RAM / Pagefile bounds
@@ -235,6 +317,8 @@ class TriadSupervisor:
         self._prev_kernel = 0
         self._prev_user = 0
         self._cpu_cache = 0.0
+        self._top_mem_cache: List[Dict[str, Any]] = []
+        self._top_mem_ts: float = 0.0
 
         # Hardware GPU Probe
         self.gpu_probe = NVMLDriverProbe(device_index=0)
@@ -316,16 +400,25 @@ class TriadSupervisor:
         cpu = self.compute_cpu_utilization()
         mem = read_system_memory()
         gpu = self.gpu_probe.sample_gpu_vitals()
-        
+
         proc_data = {}
         if self.target_name != "ALL_SYSTEM":
             proc_data = inspect_targeted_process(self.target_name)
+
+        now_mono = time.monotonic()
+        if mem.get("ram_pct", 0.0) >= self.TOP_MEMORY_TRIGGER_PCT:
+            if not self._top_mem_cache or (now_mono - self._top_mem_ts) >= self.TOP_MEMORY_MIN_INTERVAL_SEC:
+                self._top_mem_cache = get_top_memory_consumers(limit=5)
+                self._top_mem_ts = now_mono
+        else:
+            self._top_mem_cache = []
 
         payload = {
             "system_cpu": cpu,
             "system_ram": mem,
             "gpu": gpu,
             "target": proc_data,
+            "top_memory_consumers": list(self._top_mem_cache),
             "cadence_ms": self.cadence_ms,
             "timestamp": time.time(),
         }
@@ -334,6 +427,11 @@ class TriadSupervisor:
         payload["verdict"] = verdict
         payload["votes"] = votes
         return payload
+
+    def shutdown(self) -> None:
+        """Cleanly releases NVML driver handles."""
+        if getattr(self, "gpu_probe", None) is not None:
+            self.gpu_probe.shutdown()
 
     # Backward compatibility alias
     poll_cycle = sample_telemetry

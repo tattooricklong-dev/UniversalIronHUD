@@ -21,6 +21,7 @@ if sys.platform == "win32":
     GENERIC_READ = 0x80000000
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
+    FILE_SHARE_DELETE = 0x00000004
     OPEN_EXISTING = 3
     FILE_ATTRIBUTE_NORMAL = 0x00000080
     INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
@@ -78,13 +79,14 @@ class Win32SpartanReader:
         self.h_file = CreateFileW(
             self.file_path,
             GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             None
         )
-        if self.h_file == INVALID_HANDLE_VALUE:
+        if not self.h_file or self.h_file == INVALID_HANDLE_VALUE:
+            self.h_file = INVALID_HANDLE_VALUE
             return False
 
         self.h_map = CreateFileMappingW(
@@ -112,13 +114,17 @@ class Win32SpartanReader:
         return True
 
     def read_telemetry(self) -> dict | None:
-        """Reads and validates the 64-byte frame using pointer arithmetic and CRC32 verification."""
-        if not self._is_mapped:
-            if not self.map_view():
-                return None
+        """
+        Reads and validates the 64-byte frame via scoped Win32 MapViewOfFile + CRC32,
+        releasing section handles in `finally` so atomic `os.replace()` writers never hit WinError 5.
+        """
+        if not self._is_mapped and not self.map_view():
+            return None
+        try:
+            raw_bytes = ctypes.string_at(self.p_view, 64)
+        finally:
+            self.close()
 
-        # Copy raw 64 bytes from mapped memory address
-        raw_bytes = ctypes.string_at(self.p_view, 64)
         if len(raw_bytes) != 64:
             return None
 
@@ -154,12 +160,12 @@ class Win32SpartanReader:
         if self.p_view:
             UnmapViewOfFile(self.p_view)
             self.p_view = None
-        if self.h_map != INVALID_HANDLE_VALUE:
+        if self.h_map and self.h_map != INVALID_HANDLE_VALUE:
             CloseHandle(self.h_map)
-            self.h_map = INVALID_HANDLE_VALUE
-        if self.h_file != INVALID_HANDLE_VALUE:
+        self.h_map = INVALID_HANDLE_VALUE
+        if self.h_file and self.h_file != INVALID_HANDLE_VALUE:
             CloseHandle(self.h_file)
-            self.h_file = INVALID_HANDLE_VALUE
+        self.h_file = INVALID_HANDLE_VALUE
         self._is_mapped = False
 
     def __del__(self):

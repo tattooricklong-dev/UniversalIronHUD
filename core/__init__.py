@@ -4,10 +4,12 @@ Core telemetry & consensus package for Universal Iron HUD.
 
 from .iron_gateway_core import (
     TriadSupervisor,
-    read_system_memory,
-    read_system_cpu_times,
+    get_top_memory_consumers,
     inspect_targeted_process,
+    read_system_cpu_times,
+    read_system_memory,
     terminate_target_processes,
+    trim_current_working_set,
 )
 from .triad_prefetch_medium import (
     Chamber,
@@ -34,8 +36,10 @@ __all__ = [
     "TCIP_RING_NAME",
     "TcipFrame",
     "TriadSupervisor",
-    "read_system_memory",
-    "read_system_cpu_times",
+    "get_top_memory_consumers",
     "inspect_targeted_process",
+    "read_system_cpu_times",
+    "read_system_memory",
     "terminate_target_processes",
+    "trim_current_working_set",
 ]

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import time
@@ -22,6 +23,7 @@ from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
+import zlib
 
 # Ensure package root is in sys.path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -30,10 +32,17 @@ if PROJECT_ROOT not in sys.path:
 
 from core.iron_gateway_core import (
     TriadSupervisor,
-    read_system_memory,
+    get_top_memory_consumers,
     inspect_targeted_process,
+    read_system_memory,
+    trim_current_working_set,
 )
 from core.nvml_probe import NVMLDriverProbe
+from core.spartan_ctypes_reader import (
+    SPARTAN_MAGIC,
+    STRUCT_FORMAT_BODY,
+    Win32SpartanReader,
+)
 from core.triad_prefetch_medium import (
     Chamber,
     FRAME_SIZE,
@@ -48,11 +57,15 @@ from ui.snappable_iron_hud import (
     TARPIT_STANDBY_TEXT,
     TRIAD_STANDBY_FG,
     TRIAD_STANDBY_TEXT,
+    acquire_single_instance_mutex,
     format_ceiling_readout,
+    format_hw_consensus_readout,
     format_tarpit_transmuter_readout,
     format_tcip_triad_readout,
+    format_top_memory_readout,
     get_all_monitors_workareas,
     read_shared_json_pulse,
+    release_single_instance_mutex,
 )
 
 
@@ -560,6 +573,133 @@ class TestPotentiometerAndPresets(unittest.TestCase):
                 self.assertEqual(hud.core.cadence_ms, 300)
                 self.assertEqual(hud._alpha_idle, 0.45)
                 self.assertEqual(hud.core.target_name, "python.exe")
+
+    def test_top_memory_consumers_probe_latency_and_threshold_gate(self) -> None:
+        t0 = time.perf_counter()
+        top = get_top_memory_consumers(limit=5)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 80.0)
+        self.assertGreaterEqual(len(top), 1)
+        self.assertLessEqual(len(top), 5)
+        ws_list = [item["working_set_mb"] for item in top]
+        self.assertEqual(ws_list, sorted(ws_list, reverse=True))
+
+        sup = TriadSupervisor()
+        try:
+            with (
+                patch(
+                    "core.iron_gateway_core.read_system_memory",
+                    return_value={"ram_pct": 42.0, "ram_used_mb": 13500.0, "ram_total_mb": 32768.0, "pf_used_mb": 512.0},
+                ),
+                patch("core.iron_gateway_core.get_top_memory_consumers") as mock_top,
+            ):
+                low_sample = sup.sample_telemetry()
+                mock_top.assert_not_called()
+                self.assertEqual(low_sample["top_memory_consumers"], [])
+
+            with (
+                patch(
+                    "core.iron_gateway_core.read_system_memory",
+                    return_value={"ram_pct": 68.5, "ram_used_mb": 22400.0, "ram_total_mb": 32768.0, "pf_used_mb": 2048.0},
+                ),
+                patch(
+                    "core.iron_gateway_core.get_top_memory_consumers",
+                    return_value=[{"name": "Stalker2.exe", "pid": 7777, "working_set_mb": 8940.0}],
+                ) as mock_top_high,
+            ):
+                high_sample = sup.sample_telemetry()
+                mock_top_high.assert_called_once_with(limit=5)
+                self.assertEqual(len(high_sample["top_memory_consumers"]), 1)
+        finally:
+            sup.shutdown()
+
+    def test_single_instance_named_mutex_and_working_set_trim(self) -> None:
+        self.assertTrue(trim_current_working_set())
+        mutex_name = f"Local\\UniversalIronHUD_Unit_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        h1 = acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h1)
+        try:
+            if sys.platform == "win32":
+                h2 = acquire_single_instance_mutex(mutex_name)
+                self.assertIsNone(h2)
+        finally:
+            release_single_instance_mutex(h1)
+
+        # Re-acquisition after release succeeds cleanly
+        h3 = acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h3)
+        release_single_instance_mutex(h3)
+
+    def test_hw_consensus_and_top_ram_formatters(self) -> None:
+        nom_txt, nom_fg = format_hw_consensus_readout(
+            "NOMINAL", {"Architect": False, "Shadowsmith": False, "Arbiter": False}
+        )
+        self.assertEqual(nom_txt, "HW GATE: NOMINAL [A:0 S:0 R:0]")
+        self.assertEqual(nom_fg, "#10B981")
+
+        warn_txt, warn_fg = format_hw_consensus_readout(
+            "WARN", {"Architect": True, "Shadowsmith": False, "Arbiter": False}
+        )
+        self.assertEqual(warn_txt, "HW GATE: ANOMALY WARN [A:1 S:0 R:0]")
+        self.assertEqual(warn_fg, "#F59E0B")
+
+        pan_txt, pan_fg = format_hw_consensus_readout(
+            "PANIC", {"Architect": True, "Shadowsmith": True, "Arbiter": True}
+        )
+        self.assertEqual(pan_txt, "HW GATE: PANIC TRIP [A:1 S:1 R:1]")
+        self.assertEqual(pan_fg, "#F43F5E")
+
+        ram_line = format_top_memory_readout(
+            [
+                {"name": "Stalker2-Win64-Shipping.exe", "pid": 9001, "working_set_mb": 9120.4},
+                {"name": "Code.exe", "pid": 4400, "working_set_mb": 1410.2},
+            ]
+        )
+        self.assertEqual(ram_line, "TOP RAM: Stalker2-Win:9120M | Code:1410M")
+        self.assertEqual(format_top_memory_readout([]), "")
+
+    def test_spartan_ctypes_reader_crc_and_share_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bin_path = Path(tmp_dir) / "spartan_state.bin"
+            swap_path = Path(tmp_dir) / "spartan_state.tmp"
+            body = struct.pack(
+                STRUCT_FORMAT_BODY,
+                SPARTAN_MAGIC,
+                2,
+                time.time_ns(),
+                98.5,
+                0.99,
+                0.0,
+                42.0,
+                51.0,
+                110.5,
+                4096.0,
+                2500,
+                4500,
+                2520,
+                b"\x00" * 10,
+            )
+            valid_frame = body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+            bin_path.write_bytes(valid_frame)
+
+            reader = Win32SpartanReader(str(bin_path))
+            try:
+                parsed = reader.read_telemetry()
+                self.assertIsNotNone(parsed)
+                assert parsed is not None
+                self.assertEqual(parsed["state_enum"], 2)
+                self.assertEqual(parsed["gpu_clock_mhz"], 2520)
+
+                # Atomic swap succeeds while mapped thanks to FILE_SHARE_DELETE
+                corrupted = bytearray(valid_frame)
+                corrupted[-1] ^= 0xFF
+                swap_path.write_bytes(bytes(corrupted))
+                os.replace(swap_path, bin_path)
+
+                reader.close()
+                self.assertIsNone(reader.read_telemetry())
+            finally:
+                reader.close()
 
 
 if __name__ == "__main__":

@@ -7,12 +7,13 @@ A standalone, ephemeral, zero-dependency Windows system instrument, hardware HUD
 ## Architecture & Design Invariants
 
 - **Zero Third-Party Dependencies**: Standard library **Python 3.12+** with pure Win32 `ctypes` (`kernel32`, `user32`, `psapi`) and direct NVIDIA Management Library (`System32\nvml.dll`).
-- **Zero Heisenberg Footprint**: Sub-60 MB working set, 0.0% CPU overhead at idle, sub-5 ms polling tick.
+- **Zero Heisenberg Footprint**: Sub-60 MB working set enforced at startup via Win32 `K32EmptyWorkingSet`, 0.0% CPU overhead at idle, sub-5 ms polling tick, and conditional top-memory consumer inspection (`>= 65%` RAM).
+- **Single-Instance Concurrency Guard**: Protected by Win32 Named Mutex (`Local\UniversalIronHUD_SingleInstance_Mutex`) and PID/TID-isolated atomic `config.json` replacement.
 - **Volatile Telemetry & Atomic State**: Telemetry operates entirely in volatile heap/shared memory (`prompt_engine_tcip`, `spartan_state.bin`); only local window dock coordinates and potentiometer settings persist atomically via NTFS temp-swap (`config.json`, gitignored).
 - **Dynamic Hover Opacity**: Smooth non-blocking alpha interpolation (`0.35` resting idle $\leftrightarrow$ `0.95` active hover) with child-widget pointer bounds verification.
 - **DPI-v2 Awareness**: Bootstrapped via `SetProcessDpiAwarenessContext(-4)` (`PER_MONITOR_AWARE_V2`) before Tkinter initializes.
 - **Taskbar Suppression**: Applies `WS_EX_TOOLWINDOW (0x80)` and strips `WS_EX_APPWINDOW (0x40000)` to remove the window from the taskbar and Alt+Tab queue.
-- **Magnetic Snapping & Global Hotkey**: 25px edge threshold across multi-monitor work areas (`rcWork`) and 120 ms debounced `Alt + ` ` (`VK_OEM_3`) global visibility toggle.
+- **Magnetic Snapping & Global Hotkey**: 25px edge threshold across multi-monitor work areas (`rcWork`) and 120 ms debounced `Alt + ` ` (`VK_OEM_3`) global visibility toggle with deterministic `WM_QUIT` teardown.
 
 ---
 

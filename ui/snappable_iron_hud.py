@@ -31,6 +31,7 @@ TARPIT_PULSE_FILE = TARPIT_TELEMETRY_DIR / "tarpit_pulse.json"
 TRANSMUTER_PULSE_FILE = TARPIT_TELEMETRY_DIR / "transmuter_pulse.json"
 TARPIT_STANDBY_TEXT = "TARPIT: STANDBY [LURE OFFLINE]"
 TARPIT_STANDBY_FG = "#64748B"
+HUD_MUTEX_NAME = "Local\\UniversalIronHUD_SingleInstance_Mutex"
 
 PRESET_PROFILES: Dict[str, Dict[str, Any]] = {
     "SYS": {"target": "ALL_SYSTEM", "architect": 1.0, "shadowsmith": 1.0, "cadence_ms": 500},
@@ -91,9 +92,48 @@ CORE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "core")
 if CORE_DIR not in sys.path:
     sys.path.insert(0, CORE_DIR)
 
-from core.iron_gateway_core import TriadSupervisor, terminate_target_processes
+from core.iron_gateway_core import (
+    TriadSupervisor,
+    terminate_target_processes,
+    trim_current_working_set,
+)
 from core.triad_prefetch_medium import SharedMemoryRing, TcipFrame
 from spartan_ctypes_reader import Win32SpartanReader
+
+
+def acquire_single_instance_mutex(mutex_name: str = HUD_MUTEX_NAME) -> int | None:
+    """
+    Acquires a Win32 Named Mutex so duplicate Launch_HUD.bat invocations exit cleanly
+    before allocating Tkinter/NVML resources or colliding on Alt+` RegisterHotKey.
+    """
+    if sys.platform != "win32":
+        return 1
+    ERROR_ALREADY_EXISTS = 183
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.CreateMutexW(None, False, mutex_name)
+    if not handle:
+        return None
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return None
+    return int(handle)
+
+
+def release_single_instance_mutex(handle: int | None) -> None:
+    """Releases a previously acquired Win32 Named Mutex handle."""
+    if sys.platform == "win32" and handle:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle(wintypes.HANDLE(handle))
+        except Exception:
+            pass
 
 
 def format_tcip_triad_readout(frame: Mapping[str, Any] | None) -> Tuple[str, str]:
@@ -272,6 +312,43 @@ def format_ceiling_readout(architect_dial: float, shadowsmith_dial: float) -> st
         f"GPU {temp_ceil:.0f}°C | VRAM {vram_ceil:.0f}%"
     )
 
+
+def format_hw_consensus_readout(
+    verdict: str | None,
+    votes: Mapping[str, Any] | None,
+) -> Tuple[str, str]:
+    """Formats local hardware TriadSupervisor verdict and node votes."""
+    v_map = votes if isinstance(votes, Mapping) else {}
+    a = int(bool(v_map.get("Architect", False)))
+    s = int(bool(v_map.get("Shadowsmith", False)))
+    r = int(bool(v_map.get("Arbiter", False)))
+    vote_tag = f"A:{a} S:{s} R:{r}"
+
+    if verdict == "PANIC":
+        return f"HW GATE: PANIC TRIP [{vote_tag}]", "#F43F5E"
+    if verdict == "WARN":
+        return f"HW GATE: ANOMALY WARN [{vote_tag}]", "#F59E0B"
+    return f"HW GATE: NOMINAL [{vote_tag}]", "#10B981"
+
+
+def format_top_memory_readout(
+    consumers: List[Mapping[str, Any]] | None,
+    max_items: int = 3,
+) -> str:
+    """Formats top working-set memory consumers when RAM load >= 65%."""
+    if not consumers or max_items <= 0:
+        return ""
+    parts: List[str] = []
+    for item in consumers[:max_items]:
+        name = str(item.get("name", "?"))
+        if name.lower().endswith(".exe"):
+            name = name[:-4]
+        if len(name) > 12:
+            name = name[:12]
+        ws = float(item.get("working_set_mb", 0.0))
+        parts.append(f"{name}:{ws:.0f}M")
+    return f"TOP RAM: {' | '.join(parts)}" if parts else ""
+
 # --- 2. Multi-Monitor Work Area Resolution ---
 
 class RECT(ctypes.Structure):
@@ -416,6 +493,7 @@ class SnappableIronHUD(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # Global Hotkey Hook (Alt + ` / ~)
+        self._hotkey_thread_id: int = 0
         self.hotkey_thread = threading.Thread(target=self._hotkey_listener_loop, daemon=True)
         self.hotkey_thread.start()
 
@@ -433,6 +511,9 @@ class SnappableIronHUD(tk.Tk):
             self.geometry(f"{w}x{h}+{init_x}+{init_y}")
         else:
             self.snap_dock("TR")
+
+        # Evict cold DLL/loader initialization pages to enforce <60 MB working-set invariant
+        self.after(400, trim_current_working_set)
 
     def _get_hwnd(self) -> int:
         hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
@@ -546,7 +627,9 @@ class SnappableIronHUD(tk.Tk):
 
     def _save_dock_position(self) -> None:
         """Atomically persists window geometry and potentiometer state to config.json via NTFS swap."""
-        temp_config_path = CONFIG_PATH.with_suffix(".tmp")
+        temp_config_path = CONFIG_PATH.with_name(
+            f"config.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         try:
             self.update_idletasks()
             payload: Dict[str, Any] = {
@@ -562,16 +645,22 @@ class SnappableIronHUD(tk.Tk):
             if "_alpha_idle" in self.__dict__:
                 payload["idle_alpha"] = round(float(self._alpha_idle), 2)
 
-            # 1. Write payload to temporary staging file
+            # 1. Write payload to PID/TID-isolated temporary staging file
             with open(temp_config_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
 
-            # 2. Atomic filesystem replace (NTFS transactional metadata commit)
-            os.replace(temp_config_path, CONFIG_PATH)
+            # 2. Atomic filesystem replace with micro-backoff against transient WinError 5 locks
+            for attempt in range(3):
+                try:
+                    os.replace(temp_config_path, CONFIG_PATH)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.005)
         except Exception:
-            # Clean up dangling temp file if a failure occurs prior to replacement
             if temp_config_path.exists():
                 try:
                     temp_config_path.unlink()
@@ -701,6 +790,11 @@ class SnappableIronHUD(tk.Tk):
         )
         self.lbl_vitals.pack(fill=tk.X, pady=(2, 0))
 
+        self.lbl_top_ram = tk.Label(
+            self.body, text="",
+            fg="#F59E0B", bg="#0B0D10", font=("Consolas", 7, "bold"), anchor="w"
+        )
+
         # GPU Line + Throttle Readout
         self.lbl_gpu_details = tk.Label(
             self.body, text="VRAM: 0.0/16.0 GB (0%) | 0.0W | THROTTLE: NONE",
@@ -724,6 +818,13 @@ class SnappableIronHUD(tk.Tk):
         )
         self.btn_kill.pack(side=tk.RIGHT, padx=2)
         self.btn_kill.pack_forget()
+
+        # Local Hardware Consensus Gate Strip (driven by TriadSupervisor + Potentiometers)
+        self.lbl_hw_consensus = tk.Label(
+            self.body, text="HW GATE: NOMINAL [A:0 S:0 R:0]",
+            fg="#10B981", bg="#0B0D10", font=("Consolas", 8, "bold"), anchor="w"
+        )
+        self.lbl_hw_consensus.pack(fill=tk.X, pady=(2, 0))
 
         self.lbl_triad = tk.Label(
             self.body, text=TRIAD_STANDBY_TEXT,
@@ -1021,6 +1122,11 @@ class SnappableIronHUD(tk.Tk):
         HOTKEY_ID = 0x1F01
         WM_HOTKEY = 0x0312
 
+        try:
+            self._hotkey_thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
+        except Exception:
+            self._hotkey_thread_id = 0
+
         if not ctypes.windll.user32.RegisterHotKey(
             None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_OEM_3
         ):
@@ -1029,12 +1135,13 @@ class SnappableIronHUD(tk.Tk):
 
         msg = wintypes.MSG()
         while self.active:
-            # Peek and fetch messages from this thread's message queue
-            if ctypes.windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
-                    self._on_hotkey_received()
-                ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
-                ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
+            ret = ctypes.windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                self._on_hotkey_received()
+            ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
+            ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
 
         ctypes.windll.user32.UnregisterHotKey(None, HOTKEY_ID)
 
@@ -1152,20 +1259,33 @@ class SnappableIronHUD(tk.Tk):
         self.render_tarpit_telemetry(pulses)
         return pulses
 
-    def _on_close(self) -> None:
+    def _teardown_resources(self) -> None:
+        """Flushes config, unblocks Win32 hotkey loop, and closes shared memory & NVML handles."""
         self.active = False
         self._save_dock_position()
+        tid = getattr(self, "_hotkey_thread_id", 0)
+        if sys.platform == "win32" and tid:
+            try:
+                WM_QUIT = 0x0012
+                ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
         self.detach_tcip_ring()
         if hasattr(self, "spartan_reader") and self.spartan_reader:
             self.spartan_reader.close()
+        core = self.__dict__.get("core")
+        if core is not None and hasattr(core, "shutdown"):
+            try:
+                core.shutdown()
+            except Exception:
+                pass
+
+    def _on_close(self) -> None:
+        self._teardown_resources()
         self.destroy()
 
     def _shutdown(self) -> None:
-        self.active = False
-        self._save_dock_position()
-        self.detach_tcip_ring()
-        if hasattr(self, "spartan_reader") and self.spartan_reader:
-            self.spartan_reader.close()
+        self._teardown_resources()
         self.destroy()
         sys.exit(0)
 
@@ -1214,6 +1334,25 @@ class SnappableIronHUD(tk.Tk):
         self.lbl_vitals.configure(
             text=f"RAM: {ram['ram_used_mb']/1024:.1f}/{ram['ram_total_mb']/1024:.1f}GB | PF: {ram['pf_used_mb']:.0f}MB"
         )
+
+        # Conditional Top Memory Consumers Strip (active only when RAM >= 65%)
+        lbl_top_ram = self.__dict__.get("lbl_top_ram")
+        if lbl_top_ram is not None:
+            top_txt = format_top_memory_readout(metrics.get("top_memory_consumers"))
+            if top_txt:
+                lbl_top_ram.configure(text=top_txt)
+                if not lbl_top_ram.winfo_ismapped():
+                    lbl_top_ram.pack(fill=tk.X, after=self.lbl_vitals)
+            elif lbl_top_ram.winfo_ismapped():
+                lbl_top_ram.pack_forget()
+
+        # Local Hardware Consensus Gate Readout
+        lbl_hw = self.__dict__.get("lbl_hw_consensus")
+        if lbl_hw is not None:
+            hw_txt, hw_fg = format_hw_consensus_readout(
+                metrics.get("verdict"), metrics.get("votes")
+            )
+            lbl_hw.configure(text=hw_txt, fg=hw_fg)
 
         # Interactive Target Strip + Kill Button Trigger
         tgt = metrics.get("target", {})
@@ -1310,7 +1449,18 @@ class SnappableIronHUD(tk.Tk):
         self.lbl_gpu_radar.configure(text=txt_gpu, fg=col_gpu)
 
 
+def main() -> int:
+    mutex_handle = acquire_single_instance_mutex()
+    if mutex_handle is None:
+        return 0
+    try:
+        supervisor = TriadSupervisor()
+        hud = SnappableIronHUD(supervisor)
+        hud.mainloop()
+        return 0
+    finally:
+        release_single_instance_mutex(mutex_handle)
+
+
 if __name__ == "__main__":
-    supervisor = TriadSupervisor()
-    hud = SnappableIronHUD(supervisor)
-    hud.mainloop()
+    sys.exit(main())
